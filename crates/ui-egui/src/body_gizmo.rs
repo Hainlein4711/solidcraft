@@ -235,23 +235,24 @@ fn idle_fade(strength: f32) -> f32 {
     0.55 * (1.0 - strength)
 }
 
-/// The colour face `face` is painted before shading.
+/// The colour face `face` is painted before shading. The hovered face's highlight comes and goes with
+/// the navigator's strength, so it doesn't jump ahead of the faces beside it (#38820).
 fn face_colour(shape: &Shape, face: Option<u32>, look: &Look) -> Color32 {
     let [navigator_face, hover, body, background] = look.colours;
     let hovered = face.is_some() && face == look.hovered;
     match look.texture {
         // As on the axes, the hovered target is one flat colour.
-        NavigatorTexture::Themed if hovered => hover,
+        NavigatorTexture::Themed if hovered => navigator_face.lerp_to_gamma(hover, look.strength),
         NavigatorTexture::Themed => navigator_face,
         NavigatorTexture::Modeled => {
-            let own = shape.colour_of(face).map_or(body, |[r, g, b]| rgb(r, g, b));
+            // Idle, it fades into the view as the axes does.
+            let own = shape.colour_of(face).map_or(body, |[r, g, b]| rgb(r, g, b)).lerp_to_gamma(background, idle_fade(look.strength));
             if hovered {
                 // As the view shows a face under the pointer: its own colour, a little lighter.
-                let k = look.lift;
+                let k = (f32::from(look.lift) * look.strength).round() as u8;
                 return rgb(own.r().saturating_add(k), own.g().saturating_add(k), own.b().saturating_add(k));
             }
-            // Idle, it fades into the view as the axes does.
-            own.lerp_to_gamma(background, idle_fade(look.strength))
+            own
         }
     }
 }
@@ -274,7 +275,8 @@ fn compose(r: &Raster, shape: &Shape, look: &Look) -> egui::ColorImage {
                     let face = mesh.tri_face.get(tri as usize).copied();
                     let base = *colours.entry(face).or_insert_with(|| face_colour(shape, face, look));
                     let flat = face.is_some() && face == look.hovered && look.texture == NavigatorTexture::Themed;
-                    let colour = if flat { base } else { dim(base, r.shade.get(i).copied().unwrap_or(1.0)) };
+                    let shade = r.shade.get(i).copied().unwrap_or(1.0);
+                    let colour = dim(base, if flat { egui::lerp(shade..=1.0, look.strength) } else { shade });
                     for (acc, v) in sum.iter_mut().zip([colour.r(), colour.g(), colour.b(), 255]) {
                         *acc += f32::from(v);
                     }
@@ -416,7 +418,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
                         // Idle, the model's edges fade into the view with its faces.
                         NavigatorTexture::Modeled => view.body_edge.lerp_to_gamma(view.viewport_top, idle_fade(strength)),
                     };
-                    painter.line_segment([to_screen(*a), to_screen(*b)], Stroke::new(1.0, if lit { hover_outline } else { edge }));
+                    painter.line_segment(
+                        [to_screen(*a), to_screen(*b)],
+                        Stroke::new(1.0, if lit { edge.lerp_to_gamma(hover_outline, strength) } else { edge }),
+                    );
                 }
             }
             let w = cache.raster.side;
@@ -711,6 +716,34 @@ mod tests {
             h.app.run("view.navigator", json!({"texture": texture})).unwrap();
             h.frames(2);
             assert!(crate::scenario::count_of("body_gizmo:faces").is_some_and(|n| n >= 3.0), "{texture}");
+        }
+    }
+
+    /// #38820: the face under the pointer fades in with the rest of the navigator. It was drawn in its
+    /// full hover colour from the first frame, while the faces beside it were still faint.
+    #[test]
+    fn the_hovered_face_fades_in_with_the_navigator() {
+        let h = boxed();
+        let shape = Shape::of_body(&h.app.session, &body_name(&h)).unwrap();
+        let r = raster(&shape.mesh, &Camera::default(), 64);
+        let (face, sample) = face_samples(&r, &shape.mesh)[0];
+        let at = (sample / r.side / SS) * (r.side / SS) + sample % r.side / SS;
+        for t in [Tokens::light(), Tokens::dark()] {
+            for texture in [NavigatorTexture::Modeled, NavigatorTexture::Themed] {
+                let pixel = |hovered: Option<u32>, strength: f32| {
+                    let navigator_face = t.navigator(false).navigator_face.lerp_to_gamma(t.navigator_face, strength);
+                    let colours = [navigator_face, t.navigator_hover, t.body, t.viewport_top];
+                    compose(&r, &shape, &Look { hovered, texture, strength, colours, lift: t.hover_face_lift }).pixels()[at]
+                };
+                let far = |a: Color32, b: Color32| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
+                assert_eq!(pixel(Some(face), 0.0), pixel(None, 0.0), "{texture:?}: starts from the idle look");
+                assert_ne!(pixel(Some(face), 1.0), pixel(None, 1.0), "{texture:?}: highlighted once active");
+                let whole = far(pixel(Some(face), 0.0), pixel(Some(face), 1.0));
+                for i in 0..10_u8 {
+                    let step = far(pixel(Some(face), f32::from(i) / 10.0), pixel(Some(face), f32::from(i + 1) / 10.0));
+                    assert!(step <= whole / 5 + 4, "{texture:?}: step {i} jumps by {step} of {whole}");
+                }
+            }
         }
     }
 
