@@ -208,7 +208,8 @@ fn visible_edges(mesh: &Mesh, view: &View, r: &Raster) -> Vec<(usize, [f64; 2], 
 struct Look {
     hovered: Option<u32>,
     texture: NavigatorTexture,
-    active: bool,
+    /// From 0 (idle, faded into the view) to 1 (active, in full colour).
+    strength: f32,
     /// Face, hover, the theme's body colour and the view's background.
     colours: [Color32; 4],
     /// How much lighter the view draws a face under the pointer (grey levels; modeled).
@@ -229,6 +230,11 @@ fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// How far the navigator's colours are mixed into the view's background at `strength`.
+fn idle_fade(strength: f32) -> f32 {
+    0.55 * (1.0 - strength)
+}
+
 /// The colour face `face` is painted before shading.
 fn face_colour(shape: &Shape, face: Option<u32>, look: &Look) -> Color32 {
     let [navigator_face, hover, body, background] = look.colours;
@@ -245,7 +251,7 @@ fn face_colour(shape: &Shape, face: Option<u32>, look: &Look) -> Color32 {
                 return rgb(own.r().saturating_add(k), own.g().saturating_add(k), own.b().saturating_add(k));
             }
             // Idle, it fades into the view as the axes does.
-            if look.active { own } else { own.lerp_to_gamma(background, 0.55) }
+            own.lerp_to_gamma(background, idle_fade(look.strength))
         }
     }
 }
@@ -334,11 +340,20 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     }
     crate::scenario::publish_rect("axis_view:outer", outer);
     let (c, radius, scale) = disc(app, rect);
+    // A press on the navigator holds it from its first frame to the one that lets go, also while it
+    // is not an orbit yet or no longer one (#38820).
+    let was_held = app.viewport.axis_drag.is_some();
     let orbiting = axis_view_orbit(app, ui, rect, true);
+    let held = was_held || app.viewport.axis_drag.is_some();
     let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
-    let active = orbiting || (!dragging && ui.rect_contains_pointer(outer));
-    let t = Tokens::get().navigator(active);
+    let active = held || (!dragging && ui.rect_contains_pointer(outer));
+    // It fades between its two looks instead of jumping when the pointer comes or goes.
+    let fade_time = if ui.ctx().global_style().animation_time > 0.0 { crate::ui_kit::NAV_FADE_SECONDS } else { 0.0 };
+    let strength = ui.ctx().animate_bool_with_time(ui.scope_id().with("body_gizmo_strength"), active, fade_time);
+    let t = Tokens::get();
+    let idle = t.navigator(false);
     crate::scenario::publish_count("navigator:active", f64::from(u8::from(active)));
+    crate::scenario::publish_count("navigator:strength", f64::from(strength));
     let ppp = ui.ctx().pixels_per_point();
     let px = ((2.0 * radius * ppp).ceil().max(1.0) as usize).min(MAX_PIXELS);
     let side = px * SS;
@@ -377,8 +392,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
             let look = Look {
                 hovered: face,
                 texture,
-                active,
-                colours: [t.navigator_face, t.navigator_hover, view.body, view.viewport_top],
+                strength,
+                colours: [idle.navigator_face.lerp_to_gamma(t.navigator_face, strength), t.navigator_hover, view.body, view.viewport_top],
                 lift: view.hover_face_lift,
             };
             if cache.look != Some(look) || cache.texture.is_none() {
@@ -397,10 +412,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
             for lit in [false, true] {
                 for (_, a, b) in cache.raster.edges.iter().filter(|(e, _, _)| of_hovered(*e) == lit) {
                     let edge = match texture {
-                        NavigatorTexture::Themed => t.navigator_border,
+                        NavigatorTexture::Themed => idle.navigator_border.lerp_to_gamma(t.navigator_border, strength),
                         // Idle, the model's edges fade into the view with its faces.
-                        NavigatorTexture::Modeled if active => view.body_edge,
-                        NavigatorTexture::Modeled => view.body_edge.lerp_to_gamma(view.viewport_top, 0.55),
+                        NavigatorTexture::Modeled => view.body_edge.lerp_to_gamma(view.viewport_top, idle_fade(strength)),
                     };
                     painter.line_segment([to_screen(*a), to_screen(*b)], Stroke::new(1.0, if lit { hover_outline } else { edge }));
                 }
@@ -424,6 +438,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
             navigator_controls::navigate(app, None, Some(app.cam.to_frame(normal)), None, navigator_controls::custom_pivot(app));
         }
     }
+    // The arrows and buttons come and go with the body's colours.
+    let mut painter = painter;
+    painter.multiply_opacity(strength);
+    let active = strength > 0.0;
     if shown.arrows {
         navigator_controls::arrows(app, ui, &painter, c, scale, active, t);
     }
@@ -486,7 +504,7 @@ mod tests {
     fn hostile_raster_sizes_and_cameras_never_panic() {
         let h = boxed();
         let shape = Shape::of_body(&h.app.session, &body_name(&h)).unwrap();
-        let look = Look { hovered: Some(0), texture: NavigatorTexture::Modeled, active: false, colours: [Color32::WHITE; 4], lift: u8::MAX };
+        let look = Look { hovered: Some(0), texture: NavigatorTexture::Modeled, strength: 0.0, colours: [Color32::WHITE; 4], lift: u8::MAX };
         for side in [0, 1, 2, 3, usize::MAX] {
             let r = raster(&shape.mesh, &Camera::default(), side);
             assert!(r.side >= 1 && r.side <= MAX_PIXELS * SS);
@@ -503,6 +521,58 @@ mod tests {
         let mut h = boxed();
         custom(&mut h);
         check_face_clicks(&mut h);
+    }
+
+    /// #38820: a press, the orbit and the release keep the navigator in its active look in every
+    /// frame. It was drawn idle for the frame that let go.
+    #[test]
+    fn custom_navigator_stays_active_from_press_to_release() {
+        let mut h = boxed();
+        custom(&mut h);
+        let c = crate::scenario::rect_of("axis_view:outer").unwrap().center();
+        let before = h.app.cam;
+        let active = |step: &str| assert_eq!(crate::scenario::count_of("navigator:active"), Some(1.0), "{step}");
+        h.frame_with(vec![egui::Event::PointerMoved(c)]);
+        h.frames(1);
+        active("hover");
+        h.frame_with(crate::test_support::pointer(c, true));
+        active("press");
+        for i in 1..=12 {
+            h.frame_with(vec![egui::Event::PointerMoved(c + vec2(i as f32 * 3.0, i as f32))]);
+            active(&format!("move {i}"));
+        }
+        assert!(h.app.cam.back().dist(before.back()) > 1e-2, "the drag orbited the view");
+        h.frame_with(crate::test_support::pointer(c + vec2(36.0, 12.0), false));
+        active("release");
+        h.frame();
+        active("after the release, the pointer still on it");
+    }
+
+    /// #38820: the navigator fades between its idle and its active look when the pointer comes and
+    /// goes, and ends in exactly the one or the other.
+    #[test]
+    fn custom_navigator_fades_when_the_pointer_enters_and_leaves() {
+        let mut h = boxed();
+        custom(&mut h);
+        h.ctx.global_style_mut(|style| style.animation_time = 0.1);
+        let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
+        let away = h.app.viewport.rect.unwrap().center();
+        assert!(!outer.contains(away));
+        let strength = || crate::scenario::count_of("navigator:strength").unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(away)]);
+        h.frames(30);
+        assert_eq!(strength(), 0.0, "idle");
+        for (at, end) in [(outer.center(), 1.0), (away, 0.0)] {
+            h.frame_with(vec![egui::Event::PointerMoved(at)]);
+            let mut seen = vec![strength()];
+            for _ in 0..30 {
+                h.frame();
+                seen.push(strength());
+            }
+            assert!(seen.iter().any(|s| *s > 0.0 && *s < 1.0), "no jump: {seen:?}");
+            assert!(seen.windows(2).all(|w| (w[1] - w[0]) * (end - 0.5) >= 0.0), "one way only: {seen:?}");
+            assert_eq!(seen.last(), Some(&end));
+        }
     }
 
     #[test]
@@ -610,7 +680,7 @@ mod tests {
         let look = |texture| Look {
             hovered: None,
             texture,
-            active: true,
+            strength: 1.0,
             colours: [t.navigator_face, t.navigator_hover, t.body, t.viewport_top],
             lift: t.hover_face_lift,
         };
